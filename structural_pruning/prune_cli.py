@@ -36,7 +36,7 @@ from typing import Any, Sequence
 from .calibration import load_calibration_texts, tokenize_calibration_batches
 from .eval.metrics import estimate_kv_cache_bytes, inspect_model_footprint
 from .eval.runner import SUPPORTED_GROUP_SIZES, SUPPORTED_QUANTIZE_BITS
-from .ffn_pruner import prune_qwen3_ffn
+from .ffn_pruner import profile_qwen3_ffn_sensitivity, prune_qwen3_ffn
 from .gqa_pruner import prune_qwen3_joint
 from .io import (
     PRUNED_CONFIG_FILENAME,
@@ -49,6 +49,7 @@ from .layer_pruner import prune_qwen3_layers
 from .schedules import (
     SUPPORTED_FFN_SCHEDULES,
     SUPPORTED_GQA_SCHEDULES,
+    allocate_sensitivity_ffn_widths_np,
     compute_layer_ffn_widths,
     compute_layer_kv_heads,
 )
@@ -160,8 +161,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--gqa-recon-steps",
         type=int,
-        default=15,
-        help="Number of Free-Lunch single-attention local AdamW steps per GQA-pruned layer (default: 15; 0 disables).",
+        default=0,
+        help="Number of Free-Lunch single-attention local AdamW steps per GQA-pruned layer (default: 0; >0 enables local AdamW).",
     )
     parser.add_argument(
         "--min-keep-ratio",
@@ -230,8 +231,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--recon-steps",
         type=int,
-        default=25,
-        help="Number of Free-Lunch single-block local AdamW steps per layer (default: 25; 0 disables).",
+        default=0,
+        help="Number of Free-Lunch single-block local AdamW steps per layer (default: 0; >0 enables local AdamW).",
     )
     parser.add_argument(
         "--recon-lr",
@@ -426,15 +427,32 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     use_ridge = not args.no_ridge
     joint_or_ffn_report: dict[str, Any] | None = None
     if args.ffn_prune_ratio > 0.0 or args.gqa_prune_ratio > 0.0:
-        target_widths = compute_layer_ffn_widths(
-            num_layers=surviving_layers,
-            orig_intermediate=orig_intermediate,
-            target_prune_ratio=args.ffn_prune_ratio,
-            schedule=args.schedule,
-            align=align,
-            min_keep_ratio=args.min_keep_ratio,
-            max_layer_prune_ratio=args.max_layer_prune_ratio,
-        )
+        if args.ffn_prune_ratio <= 0.0:
+            target_widths = list(arch_post_drop["layer_intermediate_sizes"])
+        elif args.schedule == "sensitivity":
+            sensitivity_scores = profile_qwen3_ffn_sensitivity(
+                model=model,
+                token_batches=token_batches,
+                batch_size=args.batch_size,
+                verbose=True,
+            )
+            target_widths = allocate_sensitivity_ffn_widths_np(
+                layer_normalized_scores=sensitivity_scores,
+                target_prune_ratio=args.ffn_prune_ratio,
+                align=align,
+                min_keep_ratio=args.min_keep_ratio,
+                max_layer_prune_ratio=args.max_layer_prune_ratio,
+            )
+        else:
+            target_widths = compute_layer_ffn_widths(
+                num_layers=surviving_layers,
+                orig_intermediate=orig_intermediate,
+                target_prune_ratio=args.ffn_prune_ratio,
+                schedule=args.schedule,
+                align=align,
+                min_keep_ratio=args.min_keep_ratio,
+                max_layer_prune_ratio=args.max_layer_prune_ratio,
+            )
         # Never expand a layer beyond its current width (relevant if chaining on a pruned model).
         target_widths = [
             min(tw, cur_w)
@@ -464,7 +482,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 f"({args.schedule}, align={align}): "
                 f"min={min(target_widths)}, max={max(target_widths)}, "
                 f"realized_ffn_prune={100.0 * planned_ffn_prune:.2f}% "
-                f"(target={100.0 * args.ffn_prune_ratio:.2f}%)",
+                f"(target={100.0 * args.ffn_prune_ratio:.2f}%) | "
+                f"per-layer={target_widths}",
                 flush=True,
             )
 

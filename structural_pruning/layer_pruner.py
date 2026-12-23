@@ -6,7 +6,9 @@ Combines:
    attention-sink preservation).
 2. Strict shallow + middle ICL core + final-2 LM-head layer protection band
    (default ``protect_first = max(4, round(0.45 * orig_num_layers))`` and
-   ``protect_last = 2``), restricting removal strictly to redundant deep layers.
+   ``protect_last = 2``), restricting removal strictly to redundant deep layers,
+   plus a contiguous-drop guardrail (default ``max_consecutive_drops = 2``)
+   preventing 3+ adjacent layers from being removed back-to-back.
 3. Zero-runtime-overhead ``Prune&Comp`` offline residual magnitude compensation:
    solves the closed-form optimal scalar ``alpha`` aligning the surviving
    adjacent layer's residual update to the two-layer dense target, folds
@@ -49,19 +51,50 @@ def compute_block_influence_np(cos_sim_sum: float, total_tokens: int) -> float:
     return float(min(2.0, max(0.0, bi)))
 
 
+def _max_run_with(dropped_set: set[int], cand_orig: int) -> int:
+    """Compute contiguous dropped-layer run length containing ``cand_orig``."""
+    left = 0
+    cur = cand_orig - 1
+    while cur in dropped_set:
+        left += 1
+        cur -= 1
+    right = 0
+    cur = cand_orig + 1
+    while cur in dropped_set:
+        right += 1
+        cur += 1
+    return 1 + left + right
+
+
+# Bug fix (live Qwen/Qwen3-8B 3D pruning verification):
+# 1. Problem fixed: `select_layer_to_drop_np` had no guard against dropping 3+
+#    consecutive deep layers (on Qwen3-8B 3D pruning, L30, L31, and L32 were all
+#    dropped consecutively), creating a large residual skip gap that destabilized
+#    generation.
+# 2. Method: Added `max_consecutive_drops: int | None = 2`. Computes the set of
+#    already-dropped original layer indices `dropped_orig = set(range(orig_num_layers)) - set(original_indices)`
+#    and prefers eligible candidates whose contiguous dropped run length
+#    `_max_run_with(dropped_orig, orig_idx) <= max_consecutive_drops`, falling
+#    back to unconstrained eligible candidates only when every eligible layer
+#    would violate the constraint.
+# 3. Caveat: Keep `max_consecutive_drops=2` (or `1` for ultra-conservative drops)
+#    when dropping >=3 layers in 3D pruning so residual transitions stay smooth.
 def select_layer_to_drop_np(
     bi_scores: Sequence[float],
     original_indices: Sequence[int],
     orig_num_layers: int,
     protect_first: int | None = None,
     protect_last: int = 2,
+    max_consecutive_drops: int | None = 2,
 ) -> int:
     """Select the current position ``pos`` of the most redundant eligible layer to drop.
 
     Protects shallow + middle core layers (``orig_idx < protect_first``) and
     final LM-head alignment layers (``orig_idx >= orig_num_layers - protect_last``).
-    Among eligible positions, picks the minimum ``bi_scores[pos]`` with
-    deterministic tie-breaking by deeper original layer index first.
+    Among eligible positions, prefers candidates that do not create a contiguous
+    run of more than ``max_consecutive_drops`` dropped original layers, then
+    picks the minimum ``bi_scores[pos]`` with deterministic tie-breaking by
+    deeper original layer index first.
 
     Args:
         bi_scores: Block Influence scores aligned with the current surviving layers.
@@ -70,6 +103,9 @@ def select_layer_to_drop_np(
         protect_first: Number of initial layers protected from dropping. Defaults to
             ``max(4, int(round(0.45 * orig_num_layers)))``.
         protect_last: Number of final layers protected from dropping (default: ``2``).
+        max_consecutive_drops: Soft-hard upper bound on contiguous dropped original
+            layers (default: ``2``; ``None`` disables). Only relaxed if every
+            eligible candidate violates it.
 
     Returns:
         Integer index ``pos`` into ``bi_scores`` / ``original_indices`` to remove.
@@ -99,6 +135,16 @@ def select_layer_to_drop_np(
             f"protect_last must be a non-negative int, got {protect_last!r}"
         )
 
+    if max_consecutive_drops is not None and (
+        isinstance(max_consecutive_drops, bool)
+        or not isinstance(max_consecutive_drops, int)
+        or max_consecutive_drops < 1
+    ):
+        raise ValueError(
+            "max_consecutive_drops must be a positive int or None, "
+            f"got {max_consecutive_drops!r}"
+        )
+
     upper_bound = orig_num_layers - int(protect_last)
     eligible: list[int] = []
     for pos, raw_orig_idx in enumerate(original_indices):
@@ -113,6 +159,20 @@ def select_layer_to_drop_np(
             f"orig_num_layers={orig_num_layers}, original_indices={list(original_indices)})."
         )
 
+    candidate_pool = eligible
+    if max_consecutive_drops is not None:
+        dropped_orig = set(range(orig_num_layers)) - {
+            int(idx) for idx in original_indices
+        }
+        non_consecutive_eligible = [
+            pos
+            for pos in eligible
+            if _max_run_with(dropped_orig, int(original_indices[pos]))
+            <= max_consecutive_drops
+        ]
+        if non_consecutive_eligible:
+            candidate_pool = non_consecutive_eligible
+
     def _sort_key(pos: int) -> tuple[float, int]:
         score = float(bi_scores[pos])
         if math.isnan(score):
@@ -120,7 +180,7 @@ def select_layer_to_drop_np(
         # Lowest BI first; tie-break deterministically by deeper original index first.
         return (score, -int(original_indices[pos]))
 
-    return min(eligible, key=_sort_key)
+    return min(candidate_pool, key=_sort_key)
 
 
 def compute_prune_and_comp_scale_np(
@@ -187,6 +247,7 @@ def prune_qwen3_layers(
     verbose: bool = True,
     initial_kept_layer_indices: Sequence[int] | None = None,
     orig_num_layers: int | None = None,
+    max_consecutive_drops: int | None = 2,
 ) -> dict[str, Any]:
     """Iteratively drop redundant deep Qwen3 layers via BI + Prune&Comp + adjacent recon.
 
@@ -208,6 +269,8 @@ def prune_qwen3_layers(
         initial_kept_layer_indices: Optional existing original layer index map
             (used when chaining on an already layer-pruned checkpoint).
         orig_num_layers: Optional original base layer count for protection bounds.
+        max_consecutive_drops: Maximum contiguous dropped original layers allowed
+            before relaxing to fallback candidates (default: ``2``; ``None`` disables).
 
     Returns:
         Dictionary containing ``kept_layer_indices``, ``dropped_original_layers``,
@@ -228,6 +291,15 @@ def prune_qwen3_layers(
     if isinstance(num_drop_layers, bool) or num_drop_layers < 0:
         raise ValueError(
             f"num_drop_layers must be a non-negative int, got {num_drop_layers!r}"
+        )
+    if max_consecutive_drops is not None and (
+        isinstance(max_consecutive_drops, bool)
+        or not isinstance(max_consecutive_drops, int)
+        or max_consecutive_drops < 1
+    ):
+        raise ValueError(
+            "max_consecutive_drops must be a positive int or None, "
+            f"got {max_consecutive_drops!r}"
         )
 
     t_start = time.perf_counter()
@@ -283,6 +355,7 @@ def prune_qwen3_layers(
             "kv_cache_reduction_ratio": 0.0,
             "protect_first": resolved_protect_first,
             "protect_last": protect_last,
+            "max_consecutive_drops": max_consecutive_drops,
             "apply_magnitude_comp": apply_magnitude_comp,
             "layer_recon_steps": layer_recon_steps,
             "recon_lr": recon_lr,
@@ -303,6 +376,7 @@ def prune_qwen3_layers(
             f"[Illmined Layer Pruner] Starting iterative deep layer pruning: "
             f"drop={num_drop_layers} / {num_layers_before}L "
             f"(protect_first={resolved_protect_first}, protect_last={protect_last}, "
+            f"max_consecutive_drops={max_consecutive_drops}, "
             f"eligible orig=[{resolved_protect_first}..{resolved_orig_num_layers - protect_last - 1}]), "
             f"{len(token_batches)} calib seqs (L={next(iter(seq_lens))}), "
             f"magnitude_comp={apply_magnitude_comp}, layer_recon_steps={layer_recon_steps}",
@@ -349,13 +423,14 @@ def prune_qwen3_layers(
             h_curr = h_next
         del h_curr
 
-        # 2. Pick lowest-BI eligible deep layer.
+        # 2. Pick lowest-BI eligible deep layer (respecting max_consecutive_drops guard).
         drop_pos = select_layer_to_drop_np(
             bi_scores=bi_scores,
             original_indices=kept_layer_indices,
             orig_num_layers=resolved_orig_num_layers,
             protect_first=resolved_protect_first,
             protect_last=protect_last,
+            max_consecutive_drops=max_consecutive_drops,
         )
         dropped_orig_idx = kept_layer_indices[drop_pos]
         dropped_bi = bi_scores[drop_pos]
@@ -618,6 +693,7 @@ def prune_qwen3_layers(
         "kv_cache_reduction_ratio": kv_reduction,
         "protect_first": resolved_protect_first,
         "protect_last": protect_last,
+        "max_consecutive_drops": max_consecutive_drops,
         "apply_magnitude_comp": apply_magnitude_comp,
         "layer_recon_steps": layer_recon_steps,
         "recon_lr": recon_lr,

@@ -1,15 +1,18 @@
 """Dimension 1: Qwen3 64-aligned FFN structured width pruning + reconstruction.
 
 Combines:
-1. Magnitude x Activation RMS channel importance scoring (``rank_ffn_channels_np``).
+1. Magnitude x Activation RMS channel importance scoring (``rank_ffn_channels_np``)
+   and single-pass robust residual-normalized per-layer sensitivity profiling
+   (``profile_qwen3_ffn_sensitivity``).
 2. ``Putri`` sequential closed-form Ridge regression update for ``down_proj``
    (``solve_ridge_update_np``), aligning each pruned layer's output directly to
    the original dense trajectory ``H_dense_next`` to compensate both current-layer
    pruning error and upstream drift (can be disabled via ``use_ridge=False`` for
    clean 3-tier ablation studies).
-3. ``Free-Lunch`` single-block local ``AdamW`` reconstruction (with float32
-   master weights + monotonic best-MSE guard so reconstruction never degrades
-   the Ridge/naive solution).
+3. Optional ``Free-Lunch`` single-block local ``AdamW`` reconstruction (default
+   disabled ``recon_steps=0`` per empirical 3-tier ablation showing Tier-2
+   Residual Putri Ridge generalizes strictly better under fast calibration
+   budgets; can be enabled via ``recon_steps > 0``).
 
 All pure-NumPy/SciPy math solvers sit at top level with ZERO ``mlx`` imports so
 unit tests can run cleanly without a Metal GPU.
@@ -86,7 +89,7 @@ def rank_ffn_channels_np(
 #    and return `W_0 + dW`. As damping grows, `dW -> 0` and W stays anchored
 #    near W_0 rather than collapsing to zero. Backward-compatible when `w0=None`.
 # 3. Caveat: Always pass the sliced pretrained weight `w0` of shape `(D_out, P)`
-#    in live pruning passes, and exclude token position 0 when forming `xtx`/`xty`.
+#    in live pruning passes, and include token position 0 when forming `xtx`/`xty`.
 def solve_ridge_update_np(
     xtx: np.ndarray,
     xty: np.ndarray,
@@ -172,6 +175,163 @@ def _chunk_token_batches(
     for start in range(0, len(token_batches), batch_size):
         chunks.append([list(seq) for seq in token_batches[start : start + batch_size]])
     return chunks
+
+
+# Bug fix (live Qwen/Qwen3-8B sensitivity FFN pruning verification):
+# 1. Problem fixed: Normalizing per-layer channel scores by `y_rms = sqrt(mean(mlp_out^2))`
+#    was severely distorted on Qwen3-8B because 1-2 massive-activation BOS/outlier channels
+#    in shallow layers (L00-L04, L06, L16) and final layers (L34-L35) inflated `y_rms` by
+#    ~50-100x, crushing normal channels' normalized scores to near zero and causing
+#    `allocate_sensitivity_ffn_widths_np` to amputate L00-L04 & L34-L35 by the max -45%
+#    (PPL 11.8 -> 24.9, HellaSwag -9.8 pp).
+# 2. Method: Replaced the outlier-sensitive `y_rms` denominator with the outlier-resistant
+#    median token L2 norm of the pre-MLP residual stream `h_mid`:
+#    `robust_scale = median_t(||h_mid(t)||_2)` (fallback `1.0` if `<= 1e-8` or non-finite),
+#    while preserving full-sequence (pos 0 INCLUDED) `sq_sum` in the numerator so BOS
+#    attention-sink neurons still receive huge importance and are never pruned.
+# 3. Caveat: Never exclude token position 0 from numerator `sq_sum` on Qwen3 models, and
+#    keep `allocate_sensitivity_ffn_widths_np` shallow/final protection guardrails active.
+def profile_qwen3_ffn_sensitivity(
+    model: Any,
+    token_batches: Sequence[Sequence[int]],
+    batch_size: int = 4,
+    verbose: bool = True,
+) -> list[np.ndarray]:
+    """Profile residual-normalized per-channel FFN sensitivity in a single forward pass.
+
+    Streams ``token_batches`` through ``model.model.layers`` once with O(1)
+    hidden-state memory (in model dtype, typically ``bfloat16``) and FULL
+    sequences (including token position 0 / BOS attention sinks).
+
+    For each layer ``l`` and intermediate channel ``j``, computes::
+
+        s_{l, j} = rms(z_{l, j}) * ||W_down_l[:, j]||_2 / max(median_t(||h_mid_l(t)||_2), 1e-8)
+
+    where ``h_mid_l = h + self_attn(input_layernorm(h))`` and
+    ``z_l = swiglu(gate_proj(mlp_in), up_proj(mlp_in))``.
+
+    Args:
+        model: Unquantized ``mlx_lm.models.qwen3.Model`` instance.
+        token_batches: Uniform-length calibration token sequences.
+        batch_size: Mini-batch size for streaming calibration sequences.
+        verbose: Print per-layer sensitivity profiling progress.
+
+    Returns:
+        List of ``num_layers`` ``float64`` 1D NumPy arrays of shape ``(D_inter_l,)``.
+    """
+    import mlx.core as mx
+    from mlx_lm.models.activations import swiglu
+    from mlx_lm.models.base import create_attention_mask
+
+    if not token_batches:
+        raise ValueError("token_batches must be non-empty")
+
+    seq_lens = {len(seq) for seq in token_batches}
+    if len(seq_lens) != 1:
+        raise ValueError(
+            f"All calibration token sequences must have uniform length, got {sorted(seq_lens)}"
+        )
+
+    layers = model.model.layers
+    num_layers = len(layers)
+    mini_batches = _chunk_token_batches(token_batches, batch_size=batch_size)
+    t_start = time.perf_counter()
+
+    if verbose:
+        print(
+            f"[Illmined Sensitivity Profiler] Single-pass FFN sensitivity profiling: "
+            f"{num_layers} layers, {len(token_batches)} calib seqs (L={next(iter(seq_lens))}), "
+            f"batch_size={batch_size} (pos 0 / BOS included, median ||h_mid||_2 scale)",
+            flush=True,
+        )
+
+    # Initial embeddings kept compact in model dtype (O(1) layer activations in memory).
+    h_list: list[Any] = []
+    for mb in mini_batches:
+        emb = model.model.embed_tokens(mx.array(mb, dtype=mx.int32))
+        mx.eval(emb)
+        h_list.append(emb)
+
+    mask = create_attention_mask(h_list[0], None)
+    layer_scores: list[np.ndarray] = []
+
+    for layer_idx, layer in enumerate(layers):
+        t_layer = time.perf_counter()
+        orig_inter = int(layer.mlp.gate_proj.weight.shape[0])
+
+        sq_sum = mx.zeros((orig_inter,), dtype=mx.float32)
+        total_tokens = 0
+        h_mid_norm_chunks: list[np.ndarray] = []
+        h_next_list: list[Any] = []
+
+        for h in h_list:
+            # Full sequence (pos 0 included) so BOS attention-sink neurons are scored accurately.
+            h_mid = h + layer.self_attn(layer.input_layernorm(h), mask)
+            h_mid_f32 = h_mid.astype(mx.float32)
+            tok_norms = mx.sqrt(mx.sum(h_mid_f32 * h_mid_f32, axis=-1))
+
+            mlp_in = layer.post_attention_layernorm(h_mid)
+            z = swiglu(layer.mlp.gate_proj(mlp_in), layer.mlp.up_proj(mlp_in))
+            z_f32 = z.astype(mx.float32)
+            sq_sum = sq_sum + mx.sum(z_f32 * z_f32, axis=(0, 1))
+
+            mlp_out = layer.mlp.down_proj(z)
+            h_next = h_mid + mlp_out
+
+            mx.eval(h_next, sq_sum, tok_norms)
+            total_tokens += int(z.shape[0] * z.shape[1])
+            h_mid_norm_chunks.append(np.array(tok_norms, dtype=np.float64).ravel())
+            h_next_list.append(h_next)
+
+        rms_act_np = np.sqrt(np.array(sq_sum, dtype=np.float64) / max(total_tokens, 1))
+        all_h_mid_norms = (
+            np.concatenate(h_mid_norm_chunks)
+            if h_mid_norm_chunks
+            else np.empty((0,), dtype=np.float64)
+        )
+        med_norm = float(np.median(all_h_mid_norms)) if all_h_mid_norms.size > 0 else 1.0
+        robust_scale = (
+            med_norm if (np.isfinite(med_norm) and med_norm > 1e-8) else 1.0
+        )
+
+        down_w_f32 = layer.mlp.down_proj.weight.astype(mx.float32)
+        down_col_norms = mx.sqrt(mx.sum(down_w_f32 * down_w_f32, axis=0))
+        mx.eval(down_col_norms)
+        down_col_norms_np = np.array(down_col_norms, dtype=np.float64)
+
+        norm_scores = (rms_act_np * down_col_norms_np) / max(robust_scale, 1e-8)
+        norm_scores = np.nan_to_num(
+            norm_scores,
+            nan=0.0,
+            posinf=np.finfo(np.float64).max,
+            neginf=0.0,
+        )
+        norm_scores = np.maximum(norm_scores, 0.0).astype(np.float64, copy=False)
+        layer_scores.append(norm_scores)
+
+        h_list = h_next_list
+        del h_next_list, sq_sum, down_w_f32, down_col_norms, h_mid_norm_chunks, all_h_mid_norms
+        mx.clear_cache()
+
+        if verbose:
+            elapsed_l = time.perf_counter() - t_layer
+            p25, med, p75 = np.percentile(norm_scores, [25.0, 50.0, 75.0])
+            print(
+                f"  [Profile L{layer_idx:02d}/{num_layers - 1:02d}] "
+                f"D={orig_inter} | med_h_mid={robust_scale:.4f} | "
+                f"score p25={p25:.5f}, med={med:.5f}, p75={p75:.5f} ({elapsed_l:.2f}s)",
+                flush=True,
+            )
+
+    del h_list
+    mx.clear_cache()
+    if verbose:
+        print(
+            f"[Illmined Sensitivity Profiler] Finished {num_layers} layers in "
+            f"{time.perf_counter() - t_start:.1f}s.",
+            flush=True,
+        )
+    return layer_scores
 
 
 # Bug fix (Milestone 1 Step 2 Round 2 empirical Qwen3-1.7B verification):
@@ -302,7 +462,7 @@ def prune_single_layer_ffn(
     h_dense_next_list: Sequence[Any],
     target_w: int,
     ridge_lambda: float = 0.05,
-    recon_steps: int = 25,
+    recon_steps: int = 0,
     recon_lr: float = 5e-5,
     use_ridge: bool = True,
 ) -> tuple[dict[str, Any], list[Any]]:
@@ -452,7 +612,7 @@ def prune_single_layer_ffn(
         mse_ridge = mse_naive
         ridge_accepted = False
 
-    # Pass 3: Free-Lunch single-block local AdamW reconstruction.
+    # Pass 3: Optional Free-Lunch single-block local AdamW reconstruction.
     if recon_steps > 0:
         mse_recon, recon_accepted = _run_local_adamw_reconstruction(
             new_mlp=new_mlp,
@@ -511,20 +671,20 @@ def prune_qwen3_ffn(
     token_batches: Sequence[Sequence[int]],
     target_widths: Sequence[int],
     ridge_lambda: float = 0.05,
-    recon_steps: int = 25,
+    recon_steps: int = 0,
     recon_lr: float = 5e-5,
     batch_size: int = 4,
     verbose: bool = True,
     use_ridge: bool = True,
 ) -> dict[str, Any]:
-    """Sequentially prune Qwen3 FFN layers with Putri Ridge + Free-Lunch AdamW.
+    """Sequentially prune Qwen3 FFN layers with Putri Residual Ridge (+ optional AdamW).
 
     Args:
         model: Unquantized ``mlx_lm.models.qwen3.Model`` instance.
         token_batches: Uniform-length calibration token sequences (list of lists of ints).
         target_widths: Per-layer surviving FFN intermediate widths (length == num_layers).
         ridge_lambda: Relative diagonal damping for closed-form Ridge ``down_proj`` solve.
-        recon_steps: Number of single-block local ``AdamW`` steps per pruned layer (0 disables).
+        recon_steps: Number of single-block local ``AdamW`` steps per pruned layer (default: ``0``).
         recon_lr: Initial learning rate for local ``AdamW`` reconstruction.
         batch_size: Mini-batch size for calibration forward/backward passes.
         verbose: Print per-layer progress and MSE diagnostics.

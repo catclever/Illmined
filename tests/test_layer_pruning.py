@@ -165,6 +165,50 @@ class TestLayerSelectionAndIterativeShrinking(unittest.TestCase):
         self.assertEqual(kept[-2:], [26, 27])
         self.assertTrue(all(kept[i] < kept[i + 1] for i in range(len(kept) - 1)))
 
+    def test_max_consecutive_drops_prevents_three_adjacent_layers(self) -> None:
+        # Qwen3-8B (36L): orig 30 and orig 31 are already dropped.
+        # Even though orig 32 has the lowest BI (0.01) and orig 29 has 0.02,
+        # default max_consecutive_drops=2 MUST skip both 32 and 29 and pick 27!
+        orig_num_layers = 36
+        kept = [i for i in range(orig_num_layers) if i not in {30, 31}]
+        bi_by_orig = {i: 0.50 for i in kept}
+        bi_by_orig[32] = 0.01
+        bi_by_orig[29] = 0.02
+        bi_by_orig[27] = 0.08
+        cur_bi = [bi_by_orig[i] for i in kept]
+
+        pos = select_layer_to_drop_np(
+            bi_scores=cur_bi,
+            original_indices=kept,
+            orig_num_layers=orig_num_layers,
+        )
+        self.assertEqual(kept[pos], 27)
+
+        # Bridging case: orig 28 and orig 30 already dropped -> orig 29 would
+        # form a 3-consecutive run [28, 29, 30] and must be skipped.
+        kept_bridge = [i for i in range(orig_num_layers) if i not in {28, 30}]
+        bi_bridge = {i: 0.50 for i in kept_bridge}
+        bi_bridge[29] = 0.01
+        bi_bridge[25] = 0.09
+        pos_bridge = select_layer_to_drop_np(
+            bi_scores=[bi_bridge[i] for i in kept_bridge],
+            original_indices=kept_bridge,
+            orig_num_layers=orig_num_layers,
+        )
+        self.assertEqual(kept_bridge[pos_bridge], 25)
+
+        # Graceful fallback when EVERY remaining eligible layer violates max_consecutive_drops
+        kept_fallback = [0, 1, 2, 3, 4, 7]  # 8L with 5 and 6 already dropped, only 4 eligible
+        pos_fallback = select_layer_to_drop_np(
+            bi_scores=[0.5, 0.5, 0.5, 0.5, 0.05, 0.5],
+            original_indices=kept_fallback,
+            orig_num_layers=8,
+            protect_first=4,
+            protect_last=1,
+            max_consecutive_drops=2,
+        )
+        self.assertEqual(kept_fallback[pos_fallback], 4)
+
     def test_exhausted_budget_and_validation_errors(self) -> None:
         # 8-layer model with protect_first=4, protect_last=2 -> only [4, 5] eligible
         kept = list(range(8))
@@ -188,6 +232,14 @@ class TestLayerSelectionAndIterativeShrinking(unittest.TestCase):
             select_layer_to_drop_np([0.1], [0], orig_num_layers=28, protect_first=-1)
         with self.assertRaises(ValueError):
             select_layer_to_drop_np([0.1], [0], orig_num_layers=28, protect_last=-1)
+        with self.assertRaises(ValueError):
+            select_layer_to_drop_np(
+                [0.1] * 28, list(range(28)), orig_num_layers=28, max_consecutive_drops=0
+            )
+        with self.assertRaises(ValueError):
+            select_layer_to_drop_np(
+                [0.1] * 28, list(range(28)), orig_num_layers=28, max_consecutive_drops=True
+            )
 
 
 class TestPruneAndCompScale(unittest.TestCase):

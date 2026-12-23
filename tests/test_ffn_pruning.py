@@ -23,7 +23,11 @@ from structural_pruning.calibration import (
     tokenize_calibration_batches,
 )
 from structural_pruning.eval.runner import build_arg_parser as build_eval_arg_parser
-from structural_pruning.ffn_pruner import rank_ffn_channels_np, solve_ridge_update_np
+from structural_pruning.ffn_pruner import (
+    profile_qwen3_ffn_sensitivity,
+    rank_ffn_channels_np,
+    solve_ridge_update_np,
+)
 from structural_pruning.io import (
     PRUNED_CONFIG_FILENAME,
     _partition_weight_shards,
@@ -33,6 +37,7 @@ from structural_pruning.io import (
 from structural_pruning.prune_cli import build_arg_parser as build_prune_arg_parser
 from structural_pruning.schedules import (
     SUPPORTED_FFN_SCHEDULES,
+    allocate_sensitivity_ffn_widths_np,
     compute_layer_ffn_widths,
     validate_pruned_config,
 )
@@ -48,8 +53,11 @@ class TestFFNSchedules(unittest.TestCase):
         ]
         ratios = [0.15, 0.25, 0.30, 0.35, 0.45]
 
+        self.assertIn("sensitivity", SUPPORTED_FFN_SCHEDULES)
+        static_schedules = [s for s in SUPPORTED_FFN_SCHEDULES if s != "sensitivity"]
+
         for name, num_layers, orig_inter in configs:
-            for schedule in SUPPORTED_FFN_SCHEDULES:
+            for schedule in static_schedules:
                 for target_ratio in ratios:
                     with self.subTest(model=name, schedule=schedule, ratio=target_ratio):
                         widths = compute_layer_ffn_widths(
@@ -176,6 +184,207 @@ class TestFFNSchedules(unittest.TestCase):
             compute_layer_ffn_widths(28, 6144, 0.3, min_keep_ratio=0.0)
         with self.assertRaises(ValueError):
             compute_layer_ffn_widths(28, 6144, 0.3, max_layer_prune_ratio=0.0)
+        with self.assertRaisesRegex(ValueError, "allocate_sensitivity_ffn_widths_np"):
+            compute_layer_ffn_widths(28, 6144, 0.3, schedule="sensitivity")
+
+    def test_allocate_sensitivity_ffn_widths_alignment_bounds_and_precision(self) -> None:
+        rng = np.random.default_rng(20261223)
+        configs = [
+            ("Qwen3-1.7B", 28, 6144),
+            ("Qwen3-8B", 36, 12288),
+        ]
+        # Under default shallow+final <=10% protection and 45% per-layer cap,
+        # feasible global prune ratios cover up to ~37% (28L) / ~38% (36L).
+        ratios = [0.15, 0.25, 0.30, 0.35]
+
+        for name, num_layers, orig_inter in configs:
+            # Diverse log-normal channel importance distributions across layers
+            layer_scales = np.linspace(1.6, 0.6, num_layers)
+            scores = [
+                rng.lognormal(mean=0.0, sigma=0.6, size=orig_inter) * layer_scales[l]
+                for l in range(num_layers)
+            ]
+
+            # Zero target ratio preserves original widths verbatim
+            self.assertEqual(
+                allocate_sensitivity_ffn_widths_np(scores, target_prune_ratio=0.0, align=64),
+                [orig_inter] * num_layers,
+            )
+
+            min_expected = int(np.ceil((orig_inter * 0.55) / 64) * 64)
+            prot_min_expected = int(np.ceil((orig_inter * 0.90) / 64) * 64)
+            p_first = max(2, int(round(0.14 * num_layers)))
+
+            for target_ratio in ratios:
+                with self.subTest(model=name, ratio=target_ratio):
+                    widths = allocate_sensitivity_ffn_widths_np(
+                        layer_normalized_scores=scores,
+                        target_prune_ratio=target_ratio,
+                        align=64,
+                        min_keep_ratio=0.35,
+                        max_layer_prune_ratio=0.45,
+                    )
+                    self.assertEqual(len(widths), num_layers)
+                    for idx, w in enumerate(widths):
+                        self.assertEqual(w % 64, 0, f"width {w} is not 64-aligned")
+                        self.assertGreaterEqual(w, min_expected)
+                        self.assertLessEqual(w, orig_inter)
+                        if idx < p_first or idx >= num_layers - 2:
+                            self.assertGreaterEqual(w, prot_min_expected)
+
+                    realized = 1.0 - sum(widths) / (num_layers * orig_inter)
+                    self.assertLess(
+                        abs(realized - target_ratio),
+                        0.005,
+                        f"{name} sensitivity target={target_ratio} realized={realized:.5f}",
+                    )
+
+            # Unprotected high-ratio (0.40) also tracks target with <0.5% precision
+            widths_40 = allocate_sensitivity_ffn_widths_np(
+                layer_normalized_scores=scores,
+                target_prune_ratio=0.40,
+                align=64,
+                min_keep_ratio=0.35,
+                max_layer_prune_ratio=0.45,
+                protect_first_layers=0,
+                protect_last_layers=0,
+            )
+            realized_40 = 1.0 - sum(widths_40) / (num_layers * orig_inter)
+            self.assertLess(abs(realized_40 - 0.40), 0.005)
+
+    def test_allocate_sensitivity_protects_shallow_and_final_under_outlier_collapse(self) -> None:
+        rng = np.random.default_rng(8888)
+        num_layers = 36
+        orig_inter = 12288
+
+        # Simulate live Qwen3-8B outlier-crushed scores on L00..L04 and L34..L35 (1e-5)
+        # while deep middle/late layers L05..L33 carry normal varied sensitivity distributions.
+        scores: list[np.ndarray] = []
+        for idx in range(num_layers):
+            if idx < 5 or idx >= num_layers - 2:
+                scores.append(np.full(orig_inter, 1e-5, dtype=np.float64))
+            else:
+                # Deeper layers slightly more redundant than middle layers
+                scale = 1.3 - 0.6 * ((idx - 5) / 28.0)
+                scores.append(
+                    rng.lognormal(mean=0.0, sigma=0.5, size=orig_inter) * scale
+                )
+
+        widths = allocate_sensitivity_ffn_widths_np(
+            layer_normalized_scores=scores,
+            target_prune_ratio=0.25,
+            align=64,
+            min_keep_ratio=0.35,
+            max_layer_prune_ratio=0.45,
+        )
+        self.assertEqual(len(widths), num_layers)
+
+        min_unprotected = int(np.ceil((orig_inter * 0.55) / 64) * 64)  # 6784 (-44.8%)
+        protected_indices = list(range(5)) + [34, 35]
+
+        for idx, w in enumerate(widths):
+            self.assertEqual(w % 64, 0, f"Layer {idx} width {w} not 64-aligned")
+            self.assertGreaterEqual(w, min_unprotected)
+            self.assertLessEqual(w, orig_inter)
+
+        # ALL shallow (L00-L04) and final (L34-L35) layers must stay <= 10.5% pruned
+        # and NEVER collapse to -45% (6784) despite 1e-5 scores.
+        for idx in protected_indices:
+            layer_prune = 1.0 - (widths[idx] / orig_inter)
+            self.assertLessEqual(
+                layer_prune,
+                0.105,
+                f"Protected Layer {idx} over-pruned: {100.0 * layer_prune:.2f}% (w={widths[idx]})",
+            )
+            self.assertGreater(widths[idx], min_unprotected + 4000)
+
+        # Deep redundant layers absorb the remaining global budget cleanly.
+        unprotected_prunes = [
+            1.0 - (widths[idx] / orig_inter)
+            for idx in range(5, 34)
+        ]
+        self.assertGreater(float(np.mean(unprotected_prunes)), 0.25)
+
+        realized = 1.0 - sum(widths) / (num_layers * orig_inter)
+        self.assertLess(
+            abs(realized - 0.25),
+            0.01,
+            f"Global realized prune {realized:.5f} drifted from target 0.25",
+        )
+
+    def test_allocate_sensitivity_prunes_redundant_layers_much_more_than_sensitive(self) -> None:
+        rng = np.random.default_rng(77)
+        orig_inter = 6144
+        # 6 synthetic layers:
+        #   L0, L5: high-sensitivity (scores ~ 1.0..2.0)
+        #   L1, L4: medium-sensitivity (scores ~ 0.3..0.9)
+        #   L2, L3: redundant (scores ~ 0.02..0.20)
+        scores = [
+            rng.uniform(1.0, 2.0, size=orig_inter),   # L0 high
+            rng.uniform(0.3, 0.9, size=orig_inter),   # L1 medium
+            rng.uniform(0.02, 0.20, size=orig_inter), # L2 redundant
+            rng.uniform(0.02, 0.20, size=orig_inter), # L3 redundant
+            rng.uniform(0.3, 0.9, size=orig_inter),   # L4 medium
+            rng.uniform(1.0, 2.0, size=orig_inter),   # L5 high
+        ]
+        widths = allocate_sensitivity_ffn_widths_np(
+            layer_normalized_scores=scores,
+            target_prune_ratio=0.25,
+            align=64,
+            min_keep_ratio=0.35,
+            max_layer_prune_ratio=0.45,
+        )
+        # All 64-aligned and respecting max_layer_prune_ratio=0.45 floor (3392)
+        for w in widths:
+            self.assertEqual(w % 64, 0)
+            self.assertGreaterEqual(w, 3392)
+            self.assertLessEqual(w, orig_inter)
+
+        # Redundant layers (L2, L3) pruned MUCH more than high-sensitivity layers (L0, L5)
+        self.assertEqual(widths[0], orig_inter)
+        self.assertEqual(widths[5], orig_inter)
+        self.assertLess(widths[2], widths[1])
+        self.assertLess(widths[3], widths[4])
+        self.assertLess(widths[2], widths[0] - 2000)
+        self.assertLess(widths[3], widths[5] - 2000)
+
+        realized = 1.0 - sum(widths) / (6 * orig_inter)
+        self.assertLess(abs(realized - 0.25), 0.005)
+
+    def test_allocate_sensitivity_edge_cases_and_validation(self) -> None:
+        # Constant identical scores across layers still hit target via greedy ±align step
+        const_scores = [np.ones(1024, dtype=np.float64) for _ in range(4)]
+        widths_const = allocate_sensitivity_ffn_widths_np(
+            const_scores, target_prune_ratio=0.25, align=64, max_layer_prune_ratio=0.45
+        )
+        self.assertTrue(all(w % 64 == 0 for w in widths_const))
+        realized = 1.0 - sum(widths_const) / (4 * 1024)
+        self.assertLess(abs(realized - 0.25), 0.01)
+
+        # Extreme ratio saturates cleanly at floor
+        widths_floor = allocate_sensitivity_ffn_widths_np(
+            const_scores, target_prune_ratio=0.90, align=64, min_keep_ratio=0.35, max_layer_prune_ratio=0.45
+        )
+        expected_floor = int(np.ceil((1024 * 0.55) / 64) * 64)
+        self.assertEqual(widths_floor, [expected_floor] * 4)
+
+        # Validation errors
+        with self.assertRaises(ValueError):
+            allocate_sensitivity_ffn_widths_np([], target_prune_ratio=0.25)
+        with self.assertRaises(ValueError):
+            allocate_sensitivity_ffn_widths_np([np.ones((4, 4))], target_prune_ratio=0.25)
+        with self.assertRaises(ValueError):
+            allocate_sensitivity_ffn_widths_np([np.array([1.0, -0.5] * 64)], target_prune_ratio=0.25)
+        with self.assertRaises(ValueError):
+            allocate_sensitivity_ffn_widths_np([np.array([1.0, np.nan] * 64)], target_prune_ratio=0.25)
+        with self.assertRaises(ValueError):
+            allocate_sensitivity_ffn_widths_np([np.ones(32)], target_prune_ratio=0.25, align=64)
+        with self.assertRaises(ValueError):
+            allocate_sensitivity_ffn_widths_np(const_scores, target_prune_ratio=0.25, protect_first_layers=-1)
+        with self.assertRaises(ValueError):
+            allocate_sensitivity_ffn_widths_np(const_scores, target_prune_ratio=0.25, protect_last_layers=-1)
+        with self.assertRaises(ValueError):
+            allocate_sensitivity_ffn_widths_np(const_scores, target_prune_ratio=0.25, max_protected_prune_ratio=1.5)
 
 
 class TestChannelRankingAndRidgeSolver(unittest.TestCase):
@@ -582,9 +791,28 @@ class TestCLIAndSyntaxCompilation(unittest.TestCase):
         self.assertEqual(prune_args.quantize_bits, 4)
         self.assertEqual(prune_args.ridge_lambda, 0.05)
         self.assertEqual(prune_args.calib_samples, 128)
+        self.assertEqual(prune_args.recon_steps, 0)
+        self.assertEqual(prune_args.gqa_recon_steps, 0)
+        self.assertEqual(prune_args.layer_recon_steps, 15)
         self.assertEqual(prune_args.recon_lr, 5e-5)
         self.assertEqual(prune_args.chat_mix_ratio, 0.25)
         self.assertTrue(prune_args.eval_after)
+
+        sens_args = build_prune_arg_parser().parse_args(
+            [
+                "--model",
+                "Qwen/Qwen3-8B",
+                "--ffn-prune-ratio",
+                "0.25",
+                "--schedule",
+                "sensitivity",
+            ]
+        )
+        self.assertEqual(sens_args.schedule, "sensitivity")
+        self.assertEqual(sens_args.recon_steps, 0)
+        self.assertEqual(sens_args.gqa_recon_steps, 0)
+        self.assertEqual(sens_args.layer_recon_steps, 15)
+        self.assertTrue(callable(profile_qwen3_ffn_sensitivity))
 
         eval_args = build_eval_arg_parser().parse_args(["--model", "tmp/pruned_ckpt", "--fast"])
         self.assertEqual(eval_args.model, "tmp/pruned_ckpt")

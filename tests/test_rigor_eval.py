@@ -383,15 +383,15 @@ class TestParetoTableRenderer(unittest.TestCase):
 
         md_plain = render_pareto_markdown([r_3d, r_q4, r_q3])
         self.assertIn(
-            "| Model / Config | Params | Weight GB | KV@2K MB | PPL (↓) | HellaSwag-500 (↑) | ICL Dev | ICL Holdout | Open-Gen Loops | Paired Decode Δ% |",
+            "| Model / Config | Params | Weight GB | KV@2K MB | PPL (↓) | HellaSwag-500 (↑) | ICL Dev | ICL Holdout | Open-Gen Loops | Paired Prefill Δ% | Paired Decode Δ% |",
             md_plain,
         )
         # Sorted by weight_gb descending: Q4 (1.050) -> Q3 (0.860) -> 3D (0.840)
         self.assertLess(md_plain.index("Qwen3-1.7B Q4"), md_plain.index("Qwen3-1.7B Q3-g32"))
         self.assertLess(md_plain.index("Qwen3-1.7B Q3-g32"), md_plain.index("Qwen3-1.7B 3D-Pruned Q4"))
-        # Without paired speeds, decode delta column shows "-"
-        self.assertIn("| 0/6 | - |", md_plain)
-        self.assertIn("| 1/6 | - |", md_plain)
+        # Without paired speeds, prefill & decode delta columns show "-"
+        self.assertIn("| 0/6 | - | - |", md_plain)
+        self.assertIn("| 1/6 | - | - |", md_plain)
         # Q3 (0.860 GB, PPL 13.20) is strictly dominated by 3D (0.840 GB, PPL 12.40)
         self.assertIn("`Qwen3-1.7B Q4`", md_plain)
         self.assertIn("`Qwen3-1.7B 3D-Pruned Q4`", md_plain)
@@ -404,12 +404,12 @@ class TestParetoTableRenderer(unittest.TestCase):
                 "prefill_delta_pct": 11.8,
             },
             "Qwen3-1.7B Q3-g32": {
-                "summary": {"decode_delta_pct": 6.5},
+                "summary": {"decode_delta_pct": 6.5, "prefill_delta_pct": -1.2},
             },
         }
         md_paired = render_pareto_markdown([r_q4, r_3d, r_q3], paired_speeds=paired)
-        self.assertIn("+14.2%", md_paired)
-        self.assertIn("+6.5%", md_paired)
+        self.assertIn("| +11.8% | +14.2% |", md_paired)
+        self.assertIn("| -1.2% | +6.5% |", md_paired)
 
         # CLI roundtrip test
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -433,8 +433,143 @@ class TestParetoTableRenderer(unittest.TestCase):
                 ]
             )
             self.assertTrue(out_md.is_file())
-            self.assertIn("+14.2%", rendered)
+            self.assertIn("| +11.8% | +14.2% |", rendered)
             self.assertEqual(out_md.read_text(encoding="utf-8"), rendered)
+
+    def test_pareto_paired_speed_no_collision_same_model_path(self) -> None:
+        """BF16 / Q4-g64 / Q3-g32 / Q3-g64 share model_path='Qwen/Qwen3-1.7B' and must never collide."""
+        def _make_full_report(
+            label: str,
+            model_path: str,
+            is_pruned: bool,
+            bits: int | None,
+            gs: int | None,
+            weight_gb: float,
+            ppl: float,
+        ) -> dict:
+            r = self._make_report(
+                label=label,
+                model_path=model_path,
+                params=1_720_574_976 if not is_pruned else 1_440_000_000,
+                weight_gb=weight_gb,
+                kv_mb=224.0 if not is_pruned else 187.0,
+                ppl=ppl,
+                hs_pct=44.0,
+                dev_icl=1.0,
+                holdout_icl=1.0,
+                loops=0,
+            )
+            r["metadata"] = {
+                "model_path": model_path,
+                "is_pruned_checkpoint": is_pruned,
+                "quantize_bits": bits,
+                "group_size": gs,
+            }
+            return r
+
+        r_bf16 = _make_full_report("Qwen/Qwen3-1.7B", "Qwen/Qwen3-1.7B", False, None, None, 3.205, 18.789)
+        r_q4 = _make_full_report("Qwen/Qwen3-1.7B (4-bit g64)", "Qwen/Qwen3-1.7B", False, 4, 64, 0.902, 22.648)
+        r_q3_g32 = _make_full_report("Qwen/Qwen3-1.7B (3-bit g32)", "Qwen/Qwen3-1.7B", False, 3, 32, 0.801, 31.904)
+        r_q3_g64 = _make_full_report("Qwen/Qwen3-1.7B (3-bit g64)", "Qwen/Qwen3-1.7B", False, 3, 64, 0.701, 40.881)
+        r_3d = _make_full_report(
+            "structural_pruning/outputs/pruned/qwen3_1.7b_3d_q4 (pruned 4-bit g64)",
+            "structural_pruning/outputs/pruned/qwen3_1.7b_3d_q4",
+            True,
+            4,
+            64,
+            0.755,
+            64.253,
+        )
+
+        ps_q3_g32 = {
+            "baseline_path": "Qwen/Qwen3-1.7B",
+            "candidate_path": "Qwen/Qwen3-1.7B",
+            "baseline_label": "Qwen/Qwen3-1.7B (4-bit g64)",
+            "candidate_label": "Qwen/Qwen3-1.7B (3-bit g32)",
+            "candidate_metadata": {
+                "model_path": "Qwen/Qwen3-1.7B",
+                "is_pruned_checkpoint": False,
+                "quantize_bits": 3,
+                "group_size": 32,
+            },
+            "prefill_delta_pct": -2.3,
+            "decode_delta_pct": 0.8,
+        }
+        ps_q3_g64 = {
+            "baseline_path": "Qwen/Qwen3-1.7B",
+            "candidate_path": "Qwen/Qwen3-1.7B",
+            "baseline_label": "Qwen/Qwen3-1.7B (4-bit g64)",
+            "candidate_label": "Qwen/Qwen3-1.7B (3-bit g64)",
+            "candidate_metadata": {
+                "model_path": "Qwen/Qwen3-1.7B",
+                "is_pruned_checkpoint": False,
+                "quantize_bits": 3,
+                "group_size": 64,
+            },
+            "prefill_delta_pct": -0.5,
+            "decode_delta_pct": 1.7,
+        }
+        ps_3d = {
+            "baseline_path": "Qwen/Qwen3-1.7B",
+            "candidate_path": "structural_pruning/outputs/pruned/qwen3_1.7b_3d_q4",
+            "baseline_label": "Qwen/Qwen3-1.7B (4-bit g64)",
+            "candidate_label": "structural_pruning/outputs/pruned/qwen3_1.7b_3d_q4 (pruned 4-bit g64)",
+            "candidate_metadata": {
+                "model_path": "structural_pruning/outputs/pruned/qwen3_1.7b_3d_q4",
+                "is_pruned_checkpoint": True,
+                "quantize_bits": 4,
+                "group_size": 64,
+            },
+            "prefill_delta_pct": 19.6,
+            "decode_delta_pct": 14.0,
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            rep_paths = []
+            for fname, payload in (
+                ("bf16.json", r_bf16),
+                ("q4_g64.json", r_q4),
+                ("q3_g32.json", r_q3_g32),
+                ("q3_g64.json", r_q3_g64),
+                ("pruned_3d.json", r_3d),
+            ):
+                fp = tmp / fname
+                fp.write_text(json.dumps(payload), encoding="utf-8")
+                rep_paths.append(str(fp))
+
+            ps_paths = []
+            for fname, payload in (
+                ("paired_q3_g32.json", ps_q3_g32),
+                ("paired_q3_g64.json", ps_q3_g64),
+                ("paired_3d.json", ps_3d),
+            ):
+                fp = tmp / fname
+                fp.write_text(json.dumps(payload), encoding="utf-8")
+                ps_paths.append(str(fp))
+
+            md = pareto_table_main(
+                ["--reports", *rep_paths, "--paired-speeds", *ps_paths]
+            )
+
+        rows_by_label = {}
+        for line in md.splitlines():
+            if line.startswith("| ") and not line.startswith("| Model / Config"):
+                cols = [c.strip() for c in line.strip("|").split("|")]
+                rows_by_label[cols[0]] = cols
+
+        # BF16 and Q4-g64 baselines MUST show "-" for both Prefill & Decode (zero collision!)
+        self.assertEqual(rows_by_label["Qwen/Qwen3-1.7B"][-2:], ["-", "-"])
+        self.assertEqual(rows_by_label["Qwen/Qwen3-1.7B (4-bit g64)"][-2:], ["-", "-"])
+        # Q3-g32 gets ONLY Q3-g32's paired Prefill & Decode Δ%
+        self.assertEqual(rows_by_label["Qwen/Qwen3-1.7B (3-bit g32)"][-2:], ["-2.3%", "+0.8%"])
+        # Q3-g64 gets ONLY Q3-g64's paired Prefill & Decode Δ%
+        self.assertEqual(rows_by_label["Qwen/Qwen3-1.7B (3-bit g64)"][-2:], ["-0.5%", "+1.7%"])
+        # Pruned 3D gets ONLY 3D's paired Prefill & Decode Δ%
+        self.assertEqual(
+            rows_by_label["structural_pruning/outputs/pruned/qwen3_1.7b_3d_q4 (pruned 4-bit g64)"][-2:],
+            ["+19.6%", "+14.0%"],
+        )
 
 
 class TestRigorousDefaultsAndAblationCLI(unittest.TestCase):
@@ -546,6 +681,9 @@ class TestRigorousDefaultsAndAblationCLI(unittest.TestCase):
 
         default_args = parser.parse_args(["--ffn-prune-ratio", "0.15"])
         self.assertFalse(default_args.no_ridge)
+        self.assertEqual(default_args.recon_steps, 0)
+        self.assertEqual(default_args.gqa_recon_steps, 0)
+        self.assertEqual(default_args.layer_recon_steps, 15)
 
         no_ridge_args = parser.parse_args(
             [
@@ -575,6 +713,14 @@ class TestRigorousDefaultsAndAblationCLI(unittest.TestCase):
             sig = inspect.signature(fn)
             self.assertIn("use_ridge", sig.parameters, f"{fn.__name__} missing use_ridge")
             self.assertIs(sig.parameters["use_ridge"].default, True)
+
+        self.assertEqual(inspect.signature(prune_single_layer_ffn).parameters["recon_steps"].default, 0)
+        self.assertEqual(inspect.signature(prune_qwen3_ffn).parameters["recon_steps"].default, 0)
+        self.assertEqual(inspect.signature(prune_single_layer_gqa).parameters["recon_steps"].default, 0)
+        self.assertEqual(inspect.signature(prune_qwen3_gqa).parameters["recon_steps"].default, 0)
+        joint_sig = inspect.signature(prune_qwen3_joint).parameters
+        self.assertEqual(joint_sig["ffn_recon_steps"].default, 0)
+        self.assertEqual(joint_sig["gqa_recon_steps"].default, 0)
 
     def test_zero_top_level_mlx_imports_and_py_compile(self) -> None:
         # Run import check in a fresh subprocess so it stays valid even if

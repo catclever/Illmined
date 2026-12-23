@@ -24,47 +24,167 @@ from typing import Any, Sequence
 
 from .report import _extract_footprint_metric, _fmt_float, _fmt_params, _fmt_pct_ratio, _get_nested
 
+_CompositeKey = tuple[str, int | None, int | None]
 
-def _candidate_keys_for_report(report: dict[str, Any]) -> list[str]:
-    keys: list[str] = []
-    for raw in (
-        report.get("run_name"),
-        report.get("_source_stem"),
-        report.get("model_label"),
-        _get_nested(report, "metadata", "model_path"),
+
+def _normalize_model_path(raw_path: Any) -> str | None:
+    if isinstance(raw_path, str):
+        cleaned = raw_path.strip().rstrip("/")
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _extract_quant_spec(meta: Any) -> tuple[int | None, int | None]:
+    if not isinstance(meta, dict):
+        return (None, None)
+    bits = meta.get("quantize_bits")
+    gs = meta.get("group_size")
+    if bits is None:
+        pruned_cfg = meta.get("pruned_config")
+        if isinstance(pruned_cfg, dict) and isinstance(pruned_cfg.get("quantization"), dict):
+            bits = pruned_cfg["quantization"].get("bits")
+            gs = pruned_cfg["quantization"].get("group_size")
+    bits_int = int(bits) if bits is not None else None
+    gs_int = int(gs) if (bits_int is not None and gs is not None) else None
+    return (bits_int, gs_int)
+
+
+def _format_composite_key(key: _CompositeKey) -> str:
+    path_str, bits, gs = key
+    return f"__composite__::{path_str}::{bits}::{gs}"
+
+
+def _report_identity(report: dict[str, Any]) -> tuple[str | None, _CompositeKey | None, bool, tuple[int | None, int | None]]:
+    meta = report.get("metadata")
+    label_raw = report.get("model_label")
+    label = label_raw.strip() if isinstance(label_raw, str) and label_raw.strip() else None
+    norm_path = _normalize_model_path(_get_nested(report, "metadata", "model_path"))
+    quant_spec = _extract_quant_spec(meta)
+    is_pruned = bool(isinstance(meta, dict) and meta.get("is_pruned_checkpoint") is True)
+    comp_key = (norm_path, quant_spec[0], quant_spec[1]) if norm_path is not None else None
+    return label, comp_key, is_pruned, quant_spec
+
+
+def _entry_identity(entry: dict[str, Any]) -> tuple[str | None, _CompositeKey | None, bool, tuple[int | None, int | None]]:
+    meta = entry.get("candidate_metadata")
+    label_raw = entry.get("candidate_label")
+    label = label_raw.strip() if isinstance(label_raw, str) and label_raw.strip() else None
+    norm_path = _normalize_model_path(
+        _get_nested(entry, "candidate_metadata", "model_path") or entry.get("candidate_path")
+    )
+    quant_spec = _extract_quant_spec(meta)
+    is_pruned = bool(isinstance(meta, dict) and meta.get("is_pruned_checkpoint") is True)
+    comp_key = (norm_path, quant_spec[0], quant_spec[1]) if norm_path is not None else None
+    return label, comp_key, is_pruned, quant_spec
+
+
+def _quant_compatible(
+    report_quant: tuple[int | None, int | None],
+    entry: dict[str, Any],
+) -> bool:
+    """Return True unless ``entry`` explicitly specifies a different ``(bits, group_size)``."""
+    meta = entry.get("candidate_metadata")
+    if not isinstance(meta, dict):
+        return True
+    if "quantize_bits" not in meta and not isinstance(
+        _get_nested(meta, "pruned_config", "quantization"), dict
     ):
-        if isinstance(raw, str) and raw.strip():
-            s = raw.strip()
-            if s not in keys:
-                keys.append(s)
-            base_name = Path(s).name
-            if base_name and base_name not in keys:
-                keys.append(base_name)
-    return keys
+        return True
+    return _extract_quant_spec(meta) == report_quant
 
 
+# Bug fix (Task data_driven_sensitivity_schedule_011):
+# 1. Problem fixed: Previously `_load_paired_speed_map` and `_find_paired_speed`
+#    keyed entries by bare `candidate_path` and its basename (e.g. `"Qwen/Qwen3-1.7B"`
+#    and `"Qwen3-1.7B"`). When multiple pure-quantization configs shared the same
+#    `model_path` (BF16, Q4 g64, Q3 g32, Q3 g64), the last loaded paired-speed JSON
+#    overwrote `"Qwen/Qwen3-1.7B"` and caused BF16 and Q4-g64 baseline rows to inherit
+#    Q3-g64's paired speedup (`+1.7%`) instead of `-`.
+# 2. Method: Index paired-speed entries by exact `candidate_label` and composite key
+#    `(normalized_model_path, quantize_bits, group_size)`. Match reports strictly via
+#    exact `model_label == candidate_label` OR exact `(model_path, quantize_bits,
+#    group_size)` match, allowing bare `model_path`/basename fallback ONLY when
+#    `is_pruned_checkpoint is True` (unique checkpoint directory) and quantization
+#    specs do not conflict.
+# 3. Caveat: Never index bare `candidate_path` for unpruned HF model IDs; always
+#    disambiguate by `(bits, group_size)` or exact `candidate_label`.
 def _find_paired_speed(
     report: dict[str, Any],
-    paired_speeds: dict[str, dict[str, Any]] | None,
+    paired_speeds: dict[Any, dict[str, Any]] | None,
 ) -> dict[str, Any] | None:
     if not paired_speeds:
         return None
 
-    cand_keys = _candidate_keys_for_report(report)
-    for k in cand_keys:
-        if k in paired_speeds:
-            return paired_speeds[k]
+    r_label, r_comp, r_is_pruned, r_quant = _report_identity(report)
+    r_path = r_comp[0] if r_comp is not None else None
 
-    cand_key_set = set(cand_keys)
-    for entry in paired_speeds.values():
-        if not isinstance(entry, dict):
+    unique_entries: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for val in paired_speeds.values():
+        if isinstance(val, dict) and id(val) not in seen_ids:
+            seen_ids.add(id(val))
+            unique_entries.append(val)
+
+    # Priority 1: Exact `model_label == candidate_label` (or exact label dict key).
+    if r_label is not None:
+        for entry in unique_entries:
+            e_label, _, _, _ = _entry_identity(entry)
+            if e_label is not None and e_label == r_label:
+                return entry
+        direct = paired_speeds.get(r_label)
+        if isinstance(direct, dict) and _quant_compatible(r_quant, direct):
+            e_label, _, _, _ = _entry_identity(direct)
+            if e_label is None or e_label == r_label:
+                return direct
+
+    # Priority 2: Exact composite `(normalized_model_path, quantize_bits, group_size)` match.
+    if r_comp is not None:
+        for lookup_key in (r_comp, _format_composite_key(r_comp)):
+            direct = paired_speeds.get(lookup_key)
+            if isinstance(direct, dict):
+                return direct
+        for entry in unique_entries:
+            _, e_comp, _, _ = _entry_identity(entry)
+            if e_comp is not None and e_comp == r_comp:
+                return entry
+
+    # Priority 3: Bare `model_path` / basename fallback ONLY for pruned checkpoints
+    # (unique checkpoint directories), and never across conflicting `(bits, group_size)`.
+    if r_is_pruned and r_path is not None:
+        r_base = Path(r_path).name
+        for entry in unique_entries:
+            _, e_comp, e_is_pruned, _ = _entry_identity(entry)
+            if not _quant_compatible(r_quant, entry):
+                continue
+            e_path = e_comp[0] if e_comp is not None else None
+            if e_path is None:
+                continue
+            if not e_is_pruned and isinstance(entry.get("candidate_metadata"), dict):
+                continue
+            if e_path == r_path or (r_base and Path(e_path).name == r_base):
+                return entry
+        for k in (r_path, r_base):
+            if k and k in paired_speeds:
+                cand = paired_speeds[k]
+                if isinstance(cand, dict) and _quant_compatible(r_quant, cand):
+                    return cand
+
+    # Priority 4: Explicit `run_name` / `_source_stem` match when entry has no conflicting quant spec.
+    for raw_name in (report.get("run_name"), report.get("_source_stem")):
+        if not isinstance(raw_name, str) or not raw_name.strip():
             continue
-        for field in ("candidate_label", "candidate_path", "run_name"):
-            val = entry.get(field)
-            if isinstance(val, str) and val.strip():
-                s = val.strip()
-                if s in cand_key_set or Path(s).name in cand_key_set:
-                    return entry
+        name = raw_name.strip()
+        direct = paired_speeds.get(name)
+        if isinstance(direct, dict) and _quant_compatible(r_quant, direct):
+            e_label, _, _, _ = _entry_identity(direct)
+            if e_label is None or r_label is None or e_label == r_label:
+                return direct
+        for entry in unique_entries:
+            e_run = entry.get("run_name")
+            if isinstance(e_run, str) and e_run.strip() == name and _quant_compatible(r_quant, entry):
+                return entry
+
     return None
 
 
@@ -127,7 +247,7 @@ def _sort_key_for_row(row: dict[str, Any], sort_by: str, descending: bool) -> tu
 
 def render_pareto_markdown(
     reports: list[dict[str, Any]],
-    paired_speeds: dict[str, dict[str, Any]] | None = None,
+    paired_speeds: dict[Any, dict[str, Any]] | None = None,
     sort_by: str = "weight_gb",
     descending: bool = True,
 ) -> str:
@@ -135,8 +255,9 @@ def render_pareto_markdown(
 
     Args:
         reports: List of Illmined evaluation report dictionaries.
-        paired_speeds: Optional mapping from run label/name/path to paired-speed
-            benchmark dictionaries (from ``structural_pruning.eval.paired_speed``).
+        paired_speeds: Optional mapping from candidate label / composite key /
+            run name to paired-speed benchmark dictionaries (from
+            ``structural_pruning.eval.paired_speed``).
         sort_by: Metric key to sort rows by (``"weight_gb"``, ``"ppl"``,
             ``"hellaswag"``, or ``"none"`` to preserve input order).
         descending: Sort direction (default ``True`` so largest/baseline models
@@ -188,8 +309,8 @@ def render_pareto_markdown(
                 "icl_dev": float(dev_recall) if dev_recall is not None else None,
                 "icl_holdout": float(holdout_recall) if holdout_recall is not None else None,
                 "og_loops_str": og_loops_str,
-                "paired_decode_delta_pct": decode_delta_pct,
                 "paired_prefill_delta_pct": prefill_delta_pct,
+                "paired_decode_delta_pct": decode_delta_pct,
                 "paired_decode_iqr": decode_iqr,
             }
         )
@@ -202,11 +323,16 @@ def render_pareto_markdown(
     lines: list[str] = [
         "# Illmined Memory–Quality–Speed Pareto Frontier",
         "",
-        "| Model / Config | Params | Weight GB | KV@2K MB | PPL (↓) | HellaSwag-500 (↑) | ICL Dev | ICL Holdout | Open-Gen Loops | Paired Decode Δ% |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Model / Config | Params | Weight GB | KV@2K MB | PPL (↓) | HellaSwag-500 (↑) | ICL Dev | ICL Holdout | Open-Gen Loops | Paired Prefill Δ% | Paired Decode Δ% |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
 
     for row in parsed_rows:
+        prefill_str = (
+            f"{row['paired_prefill_delta_pct']:+.1f}%"
+            if row["paired_prefill_delta_pct"] is not None
+            else "-"
+        )
         decode_str = (
             f"{row['paired_decode_delta_pct']:+.1f}%"
             if row["paired_decode_delta_pct"] is not None
@@ -222,6 +348,7 @@ def render_pareto_markdown(
             f"| {_fmt_pct_ratio(row['icl_dev'])} "
             f"| {_fmt_pct_ratio(row['icl_holdout'])} "
             f"| {row['og_loops_str']} "
+            f"| {prefill_str} "
             f"| {decode_str} |"
         )
     lines.append("")
@@ -253,11 +380,15 @@ def _load_paired_speed_map(paths: Sequence[str | Path]) -> dict[str, dict[str, A
         if not isinstance(data, dict):
             continue
         mapping[p.stem] = data
-        for field in ("candidate_label", "candidate_path"):
-            val = data.get(field)
-            if isinstance(val, str) and val.strip():
-                mapping[val.strip()] = data
-                base = Path(val.strip()).name
+        cand_label, comp_key, is_pruned, _ = _entry_identity(data)
+        if cand_label is not None:
+            mapping[cand_label] = data
+        if comp_key is not None:
+            mapping[_format_composite_key(comp_key)] = data
+            if is_pruned:
+                cand_path = comp_key[0]
+                mapping[cand_path] = data
+                base = Path(cand_path).name
                 if base:
                     mapping[base] = data
     return mapping
