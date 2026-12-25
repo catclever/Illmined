@@ -123,15 +123,17 @@ def forward_qwen3_with_skip(
     cache: Sequence[Any] | None = None,
     skip_spec: SkipSpec | None = None,
 ) -> Any:
-    """Execute a Qwen3 forward pass with optional per-layer Attn/MLP block skipping.
+    """Execute a forward pass with optional per-layer Attn/MLP block skipping.
 
-    When ``skip_spec is None``, executes the exact full model (Prefill / Verify).
-    When ``skip_spec`` is provided, skips any layer's ``self_attn`` (leaving its
-    ``cache[idx]`` untouched) and/or ``mlp`` according to ``skip_spec``.
-
-    Compatible with both standard ``mlx_lm`` Qwen3 models (BF16 / 4-bit) and
-    Milestone 1 heterogeneous pruned Qwen3 models.
+    When ``skip_spec is None``, delegates directly to ``model(inputs, cache=cache)``
+    so any ``mlx_lm`` architecture (Qwen3, Gemma-4 hybrid sliding/full + KV-shared
+    + PLE, MoE, etc.) runs natively with exact masks, softcapping, and caching.
+    When ``skip_spec`` is provided, executes the Qwen3 layer loop skipping any
+    layer's ``self_attn`` (leaving its ``cache[idx]`` untouched) and/or ``mlp``.
     """
+    if skip_spec is None:
+        return model(inputs, cache=cache)
+
     from mlx_lm.models.base import create_attention_mask
 
     inner = model.model
@@ -149,27 +151,21 @@ def forward_qwen3_with_skip(
 
     h = inner.embed_tokens(inputs)
 
-    if skip_spec is None:
-        mask_cache = layer_caches[0] if num_layers > 0 else None
-        mask = create_attention_mask(h, mask_cache)
-        for layer, c in zip(layers, layer_caches):
-            h = layer(h, mask, c)
-    else:
-        if skip_spec.num_layers != num_layers:
-            raise ValueError(
-                f"SkipSpec.num_layers ({skip_spec.num_layers}) does not match "
-                f"model layers ({num_layers})."
-            )
-        skip_attn = skip_spec.skip_attn
-        skip_mlp = skip_spec.skip_mlp
-        active_attn = skip_spec.active_attn_layers
-        mask_cache = layer_caches[active_attn[0]] if active_attn else None
-        mask = create_attention_mask(h, mask_cache)
-        for idx, (layer, c) in enumerate(zip(layers, layer_caches)):
-            if not skip_attn[idx]:
-                h = h + layer.self_attn(layer.input_layernorm(h), mask, c)
-            if not skip_mlp[idx]:
-                h = h + layer.mlp(layer.post_attention_layernorm(h))
+    if skip_spec.num_layers != num_layers:
+        raise ValueError(
+            f"SkipSpec.num_layers ({skip_spec.num_layers}) does not match "
+            f"model layers ({num_layers})."
+        )
+    skip_attn = skip_spec.skip_attn
+    skip_mlp = skip_spec.skip_mlp
+    active_attn = skip_spec.active_attn_layers
+    mask_cache = layer_caches[active_attn[0]] if active_attn else None
+    mask = create_attention_mask(h, mask_cache)
+    for idx, (layer, c) in enumerate(zip(layers, layer_caches)):
+        if not skip_attn[idx]:
+            h = h + layer.self_attn(layer.input_layernorm(h), mask, c)
+        if not skip_mlp[idx]:
+            h = h + layer.mlp(layer.post_attention_layernorm(h))
 
     h = inner.norm(h)
     if getattr(model.args, "tie_word_embeddings", False):
@@ -637,6 +633,50 @@ def generate_self_speculative(
     )
 
 
+# Bug Fix (Milestone 4 Direction 2 — SafeRotatingKVCache O(1) Speculative Rollback):
+#   1. Problem fixed: Previously, ``_make_speculative_cache`` worked around MLX's
+#      ``RotatingKVCache.trim(n)`` circular-buffer wrap corruption by replacing
+#      every ``RotatingKVCache`` with an unbounded plain ``KVCache()``. While
+#      that prevented stale rejected draft tokens from polluting Gemma-4's
+#      sliding-window attention, it turned O(1)-memory sliding layers into O(L)
+#      unbounded allocations (leaking ~670 MB+ at 32K tokens on Gemma-4-E4B).
+#   2. Resolution logic: Replace each ``RotatingKVCache`` with
+#      ``kv_sparsity.cache.SafeRotatingKVCache(max_size=c.max_size, keep=c.keep,
+#      max_rollback=max(16, max_rollback))``, which keeps tokens in strict
+#      chronological order inside an O(1)-bounded buffer
+#      (``max_size + max_rollback + step``), returns exact ``visible_prev + N``
+#      slices matching ``RotatingKVCache`` bit-for-bit, and executes exact O(1)
+#      ``trim(n)`` rollbacks with zero stale draft leakage at any offset.
+#   3. Caveats for subsequent development: ``max_rollback`` must always be
+#      ``>= max_draft_tokens`` (default 16 safely covers all MLX PLD draft
+#      lengths L <= 5); do not import ``SafeRotatingKVCache`` at module top
+#      level if any future change introduces top-level MLX dependencies.
+def _make_speculative_cache(model: Any, max_rollback: int = 16) -> list[Any]:
+    """Create a rollback-safe prompt cache bounding sliding-window layers to O(1).
+
+    Replaces ``RotatingKVCache`` entries with ``SafeRotatingKVCache`` so
+    sliding-window models (such as Gemma-4) retain O(1) memory footprint at
+    32K+ context lengths while remaining 100% bit-exact under speculative
+    ``trim(n)`` rollbacks.
+    """
+    from mlx_lm.models.cache import RotatingKVCache, make_prompt_cache
+
+    from kv_sparsity.cache import SafeRotatingKVCache
+
+    caches = make_prompt_cache(model)
+    safe_rollback = max(16, int(max_rollback))
+    return [
+        SafeRotatingKVCache(
+            max_size=c.max_size,
+            keep=c.keep,
+            max_rollback=safe_rollback,
+        )
+        if isinstance(c, RotatingKVCache)
+        else c
+        for c in caches
+    ]
+
+
 def generate_ngram_speculative(
     model: Any,
     tokenizer: Any,
@@ -686,7 +726,9 @@ def generate_ngram_speculative(
     )
 
     effective_stops = _get_stop_token_ids(tokenizer, stop_token_ids)
-    target_cache = make_prompt_cache(model)
+    target_cache = _make_speculative_cache(
+        model, max_rollback=max(16, int(max_draft_tokens) + 4)
+    )
 
     # 1. Full unmodified Prefill (Asymmetric Sparsity Invariant: never prune L > 1).
     t_prefill_start = time.perf_counter()
@@ -925,12 +967,41 @@ def load_qwen3_for_speculative(
             metadata["model_label"] = f"{model_path} (pruned bf16)"
         return model, tokenizer, metadata
 
-    model, tokenizer = load(model_path)
+    try:
+        model, tokenizer = load(model_path)
+    except ValueError as exc:
+        # Gemma-4 E4B checkpoints include dummy k_norm/k_proj/v_proj weights on
+        # KV-shared layers that mlx_lm.models.gemma4 intentionally drops.
+        if "Received " in str(exc) and "parameters not in model" in str(exc):
+            from huggingface_hub import snapshot_download
+            from mlx_lm.utils import load_model, load_tokenizer
+
+            resolved = (
+                Path(model_path)
+                if Path(model_path).is_dir()
+                else Path(snapshot_download(model_path, local_files_only=True))
+            )
+            model, _ = load_model(resolved, strict=False)
+            tokenizer = load_tokenizer(resolved)
+        else:
+            raise
     model.eval()
     already_quantized = _model_has_quantized_layers(model)
 
     if quantize_bits is not None and not already_quantized:
-        nn.quantize(model, group_size=group_size, bits=quantize_bits)
+        base_pred = getattr(model, "quant_predicate", None)
+
+        def _safe_quant_predicate(path: str, module: Any) -> Any:
+            if not hasattr(module, "to_quantized"):
+                return False
+            return base_pred(path, module) if base_pred is not None else True
+
+        nn.quantize(
+            model,
+            group_size=group_size,
+            bits=quantize_bits,
+            class_predicate=_safe_quant_predicate,
+        )
         mx.eval(model.parameters())
         mx.clear_cache()
         effective_bits: int | None = int(quantize_bits)
@@ -945,11 +1016,16 @@ def load_qwen3_for_speculative(
         effective_gs = None
         model_label = f"{model_path} (bf16)"
 
+    num_layers = (
+        len(model.layers)
+        if hasattr(model, "layers")
+        else len(model.model.layers)
+    )
     metadata = {
         "model_path": model_path,
         "model_label": model_label,
         "is_pruned_checkpoint": False,
-        "num_layers": len(model.model.layers),
+        "num_layers": num_layers,
         "quantize_bits": effective_bits,
         "group_size": effective_gs,
     }
