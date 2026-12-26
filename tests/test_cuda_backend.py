@@ -940,6 +940,81 @@ class TestDualEmptinessTorchModel(unittest.TestCase):
         self.assertIn("1. Memory, I/O & Speed", md)
         self.assertIn("2. Fictional ICL Blind Test", md)
 
+    def test_seed_oss_arch_config_and_forward(self) -> None:
+        arch = TransformerArchConfig.from_dict(
+            {
+                "model_type": "seed_oss",
+                "vocab_size": 128,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "attention_bias": True,
+                "attention_out_bias": False,
+                "rms_norm_eps": 1e-6,
+            }
+        )
+        self.assertEqual(arch.model_type, "seed_oss")
+        self.assertTrue(arch.attention_bias)
+        self.assertFalse(arch.o_proj_bias)
+        self.assertFalse(arch.qk_norm)
+        sd = _make_synthetic_state_dict(arch, seed=77)
+        model = DualEmptinessTorchModel.from_state_dict(
+            arch,
+            state_dict=sd,
+            device="cpu",
+            dtype=torch.float32,
+            offload_mode="pinned_cpu",
+            protect_first=1,
+            protect_last=1,
+        )
+        out = model.generate([1, 5, 9, 12], max_tokens=4)
+        self.assertEqual(len(out["token_ids"]), 4)
+        self.assertEqual(out["telemetry"]["final_logical_offset"], 7)
+
+    def test_host_expert_store_staging_buffer_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shard_path = Path(tmp) / "model.safetensors"
+            save_file(
+                {
+                    "model.layers.0.mlp.gate_proj.weight": torch.randn(16, 8),
+                    "model.layers.0.mlp.up_proj.weight": torch.randn(16, 8),
+                    "model.layers.0.mlp.down_proj.weight": torch.randn(8, 16),
+                },
+                str(shard_path),
+            )
+            idx = SafetensorsShardIndex(tmp)
+            store = HostExpertStore(
+                offload_mode="disk_safetensors",
+                shard_index=idx,
+                enable_pinned_staging=True,
+            )
+            store.register_disk_layer(
+                0,
+                "model.layers.0.mlp.gate_proj.weight",
+                "model.layers.0.mlp.up_proj.weight",
+                "model.layers.0.mlp.down_proj.weight",
+            )
+            g, u, d = store._ensure_staging_buffers(
+                (16, 8), (16, 8), (8, 16), torch.float32, pin_memory=False
+            )
+            self.assertIs(
+                store._ensure_staging_buffers(
+                    (16, 8), (16, 8), (8, 16), torch.float32, pin_memory=False
+                )[0],
+                g,
+            )
+            self.assertEqual(store.staging_buffer_bytes(), (16 * 8 * 3) * 4)
+            self.assertEqual(store.host_weight_bytes(), 0)
+            stats = store.io_stats()
+            self.assertIn("pinned_staging_bytes", stats)
+            self.assertIn("staging_copy_ms_total", stats)
+            self.assertTrue(stats["staging_enabled"])
+            store.release_staging_buffers()
+            self.assertEqual(store.staging_buffer_bytes(), 0)
+            del u, d
+
     @unittest.skipUnless(
         os.environ.get("ILLMINED_TORCH_SMOKE_MODEL"),
         "Set ILLMINED_TORCH_SMOKE_MODEL (e.g. Qwen/Qwen3-1.7B) to run live HF checkpoint smoke test.",

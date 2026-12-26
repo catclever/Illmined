@@ -208,17 +208,20 @@ class TransformerArchConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TransformerArchConfig:
         raw_type = str(data.get("model_type", "qwen3")).strip().lower()
-        if raw_type not in ("qwen3", "qwen2", "llama"):
-            # Normalize aliases like qwen2_5 / llama3 if encountered
+        if raw_type not in ("qwen3", "qwen2", "llama", "seed_oss"):
+            # Normalize aliases like qwen2_5 / llama3 / seed_oss if encountered
             if raw_type.startswith("qwen3"):
                 model_type = "qwen3"
             elif raw_type.startswith("qwen2"):
                 model_type = "qwen2"
             elif raw_type.startswith("llama"):
                 model_type = "llama"
+            elif raw_type.startswith("seed_oss"):
+                model_type = "seed_oss"
             else:
                 raise ValueError(
-                    f"Unsupported model_type {raw_type!r}; expected 'qwen3', 'qwen2', or 'llama'"
+                    f"Unsupported model_type {raw_type!r}; "
+                    "expected 'qwen3', 'qwen2', 'llama', or 'seed_oss'"
                 )
         else:
             model_type = raw_type
@@ -242,11 +245,13 @@ class TransformerArchConfig:
                 rope_scaling = dict(rope_params)
 
         # Architecture-specific defaults for attention_bias & qk_norm
-        default_attn_bias = model_type == "qwen2"
+        default_attn_bias = model_type in ("qwen2", "seed_oss")
         default_qk_norm = model_type == "qwen3"
 
         attention_bias = bool(data.get("attention_bias", default_attn_bias))
-        o_proj_bias = bool(data.get("o_proj_bias", False))
+        o_proj_bias = bool(
+            data.get("o_proj_bias", data.get("attention_out_bias", False))
+        )
         qk_norm = bool(data.get("qk_norm", default_qk_norm))
 
         eos_raw = data.get("eos_token_id")
@@ -1296,6 +1301,8 @@ class DualEmptinessTorchModel(_ModuleBase):
             "peak_kv_bytes": int(peak_kv_b),
             "host_rss_bytes": int(get_host_rss_bytes()),
             "host_store_weight_bytes": int(io_stats["host_weight_bytes"]),
+            "pinned_staging_bytes": int(io_stats["pinned_staging_bytes"]),
+            "staging_copy_ms": float(io_stats["staging_copy_ms_total"]),
             "transfer_bytes": int(io_stats["transfer_bytes_total"]),
             "transfer_mb": float(io_stats["transfer_mb_total"]),
             "transfer_ms": float(io_stats["transfer_ms_total"]),

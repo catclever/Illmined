@@ -338,6 +338,7 @@ class HostExpertStore:
         *,
         shard_index: SafetensorsShardIndex | None = None,
         target_is_cuda: bool = False,
+        enable_pinned_staging: bool = True,
     ) -> None:
         if offload_mode not in ("pinned_cpu", "disk_safetensors"):
             raise ValueError(
@@ -351,6 +352,7 @@ class HostExpertStore:
         self.offload_mode: OffloadMode = offload_mode
         self.shard_index = shard_index
         self.target_is_cuda = bool(target_is_cuda)
+        self.enable_pinned_staging = bool(enable_pinned_staging)
 
         # pinned_cpu storage: layer_idx -> (gate_w, up_w, down_w) on CPU
         self._cpu_layers: dict[int, tuple[Any, Any, Any]] = {}
@@ -361,11 +363,18 @@ class HostExpertStore:
         # Optional universal language/ChatML prior per layer
         self._base_priors: dict[int, np.ndarray] = {}
 
+        # Reusable single-layer pinned CPU staging slot for disk_safetensors -> CUDA
+        # Eliminates repeated cudaHostAlloc/Free and synchronous pageable H2D copies.
+        self._staging_buffers: tuple[Any, Any, Any] | None = None
+        self._staging_spec: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], Any] | None = None
+        self._staging_ready_event: Any = None
+
         # I/O telemetry
         self.transfer_bytes_total: int = 0
         self.transfer_time_s_total: float = 0.0
         self.disk_read_bytes_total: int = 0
         self.disk_read_time_s_total: float = 0.0
+        self.staging_copy_time_s_total: float = 0.0
         self.layers_loaded_count: int = 0
 
     @property
@@ -456,6 +465,42 @@ class HostExpertStore:
             return arr
         raise KeyError(f"down_col_norm_sq not yet computed for layer {idx}")
 
+    def staging_buffer_bytes(self) -> int:
+        """Bytes held in the reusable single-layer pinned staging buffer."""
+        if self._staging_buffers is None:
+            return 0
+        return int(
+            sum(t.numel() * t.element_size() for t in self._staging_buffers)
+        )
+
+    def release_staging_buffers(self) -> None:
+        """Synchronize pending DMA (if any) and free the pinned staging buffer."""
+        if self._staging_ready_event is not None:
+            self._staging_ready_event.synchronize()
+            self._staging_ready_event = None
+        self._staging_buffers = None
+        self._staging_spec = None
+
+    def _ensure_staging_buffers(
+        self,
+        g_shape: tuple[int, ...],
+        u_shape: tuple[int, ...],
+        d_shape: tuple[int, ...],
+        dtype: Any,
+        *,
+        pin_memory: bool,
+    ) -> tuple[Any, Any, Any]:
+        torch_mod = _require_torch()
+        spec = (tuple(g_shape), tuple(u_shape), tuple(d_shape), dtype)
+        if self._staging_buffers is not None and self._staging_spec == spec:
+            return self._staging_buffers
+        g_buf = torch_mod.empty(g_shape, dtype=dtype, device="cpu", pin_memory=pin_memory)
+        u_buf = torch_mod.empty(u_shape, dtype=dtype, device="cpu", pin_memory=pin_memory)
+        d_buf = torch_mod.empty(d_shape, dtype=dtype, device="cpu", pin_memory=pin_memory)
+        self._staging_buffers = (g_buf, u_buf, d_buf)
+        self._staging_spec = spec
+        return self._staging_buffers
+
     def host_weight_bytes(self) -> int:
         """Total bytes of full FFN weights currently resident in host CPU RAM.
 
@@ -473,6 +518,7 @@ class HostExpertStore:
         self.transfer_time_s_total = 0.0
         self.disk_read_bytes_total = 0
         self.disk_read_time_s_total = 0.0
+        self.staging_copy_time_s_total = 0.0
         self.layers_loaded_count = 0
 
     def io_stats(self) -> dict[str, Any]:
@@ -480,6 +526,8 @@ class HostExpertStore:
             "offload_mode": self.offload_mode,
             "layers_loaded_count": int(self.layers_loaded_count),
             "host_weight_bytes": self.host_weight_bytes(),
+            "pinned_staging_bytes": self.staging_buffer_bytes(),
+            "staging_enabled": bool(self.enable_pinned_staging),
             "transfer_bytes_total": int(self.transfer_bytes_total),
             "transfer_mb_total": self.transfer_bytes_total / (1024**2),
             "transfer_time_s_total": float(self.transfer_time_s_total),
@@ -488,6 +536,8 @@ class HostExpertStore:
             "disk_read_mb_total": self.disk_read_bytes_total / (1024**2),
             "disk_read_time_s_total": float(self.disk_read_time_s_total),
             "disk_read_ms_total": self.disk_read_time_s_total * 1000.0,
+            "staging_copy_time_s_total": float(self.staging_copy_time_s_total),
+            "staging_copy_ms_total": self.staging_copy_time_s_total * 1000.0,
         }
 
     def load_layer_to_device(
@@ -541,17 +591,56 @@ class HostExpertStore:
             drop_cpu = True
 
         t0 = time.perf_counter()
-        if dev.type == "cuda" and stream is not None:
+        if dev.type == "cuda" and drop_cpu and self.enable_pinned_staging:
+            # Wait strictly for the prior layer's DMA to finish reading from the
+            # single pinned staging slot before overwriting it with this layer.
+            if self._staging_ready_event is not None:
+                self._staging_ready_event.synchronize()
+                self._staging_ready_event = None
+            t_stage0 = time.perf_counter()
+            g_pin, u_pin, d_pin = self._ensure_staging_buffers(
+                tuple(g_cpu.shape),
+                tuple(u_cpu.shape),
+                tuple(d_cpu.shape),
+                dtype,
+                pin_memory=torch_mod.cuda.is_available(),
+            )
+            g_pin.copy_(g_cpu)
+            u_pin.copy_(u_cpu)
+            d_pin.copy_(d_cpu)
+            del g_cpu, u_cpu, d_cpu
+            drop_cpu = False
+            self.staging_copy_time_s_total += float(time.perf_counter() - t_stage0)
+
+            t_h2d0 = time.perf_counter()
+            active_stream = (
+                stream
+                if stream is not None
+                else torch_mod.cuda.current_stream(device=dev)
+            )
+            non_blocking = bool(g_pin.is_pinned())
+            with torch_mod.cuda.stream(active_stream):
+                g_dev = g_pin.to(device=dev, dtype=dtype, non_blocking=non_blocking)
+                u_dev = u_pin.to(device=dev, dtype=dtype, non_blocking=non_blocking)
+                d_dev = d_pin.to(device=dev, dtype=dtype, non_blocking=non_blocking)
+            ready_ev = torch_mod.cuda.Event()
+            ready_ev.record(active_stream)
+            self._staging_ready_event = ready_ev
+            t1 = time.perf_counter()
+            t0 = t_h2d0
+        elif dev.type == "cuda" and stream is not None:
             non_blocking = bool(g_cpu.is_pinned())
             with torch_mod.cuda.stream(stream):
                 g_dev = g_cpu.to(device=dev, dtype=dtype, non_blocking=non_blocking)
                 u_dev = u_cpu.to(device=dev, dtype=dtype, non_blocking=non_blocking)
                 d_dev = d_cpu.to(device=dev, dtype=dtype, non_blocking=non_blocking)
+            t1 = time.perf_counter()
         elif dev.type == "cuda":
             non_blocking = bool(g_cpu.is_pinned())
             g_dev = g_cpu.to(device=dev, dtype=dtype, non_blocking=non_blocking)
             u_dev = u_cpu.to(device=dev, dtype=dtype, non_blocking=non_blocking)
             d_dev = d_cpu.to(device=dev, dtype=dtype, non_blocking=non_blocking)
+            t1 = time.perf_counter()
         else:
             # CPU / MPS: avoid aliasing pinned_cpu storage if same device & dtype
             # so caller `del` never mutates or surprises store buffers.
@@ -563,7 +652,7 @@ class HostExpertStore:
                 g_dev = g_cpu.to(device=dev, dtype=dtype)
                 u_dev = u_cpu.to(device=dev, dtype=dtype)
                 d_dev = d_cpu.to(device=dev, dtype=dtype)
-        t1 = time.perf_counter()
+            t1 = time.perf_counter()
 
         xfer_bytes = (
             g_dev.numel() * g_dev.element_size()
