@@ -17,3 +17,8 @@ dependencies = [
     "tqdm>=4.67.3",
     "transformers>=5.8.1",
 ]
+
+[project.optional-dependencies]
+cuda = [
+    "torch>=2.5.0",
+]
