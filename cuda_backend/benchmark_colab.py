@@ -39,6 +39,7 @@ from structural_pruning.eval.fictional_icl import (
 )
 from structural_pruning.eval.metrics import compute_repetition_metrics
 
+from .hybrid_factory import load_dual_emptiness_model
 from .kv_cache import TorchKVSparsityConfig
 from .model import (
     DualEmptinessTorchModel,
@@ -670,7 +671,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     tokenizer = AutoTokenizer.from_pretrained(
         args.model, local_files_only=args.local_files_only
     )
-    model = DualEmptinessTorchModel.from_pretrained(
+    model = load_dual_emptiness_model(
         args.model,
         device=dev,
         dtype=dt,
